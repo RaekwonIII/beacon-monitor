@@ -22,7 +22,7 @@ async function loadKeystores(keystoreDir: string): Promise<string[]> {
 
 async function writeKeyshares(keysharesFile: string, keyshares: string) {
   try {
-    Bun.write(keysharesFile, keyshares);
+    await Bun.write(keysharesFile, keyshares);
   } catch (error) {
     console.error("Failed to write keyshares.json:", error);
     throw new Error("Failed to write keyshares.json");
@@ -51,15 +51,15 @@ async function generate(): Promise<void> {
 
   const sdk = await initializeSSV();
 
-  let nonce = Number(await sdk.api.getOwnerNonce({ owner: ownerAddress }));
-  let operators = await sdk.api.getOperators({ operatorIds });
+  const { nonce } = await sdk.api.getOwnerNonce({ owner: ownerAddress });
+  const { operators } = await sdk.api.getOperators({ operatorIds });
 
   const keysharesPayload = await sdk.utils.generateKeyShares({
     keystore: keystores,
-    keystore_password: keystorePass,
-    operator_keys: operators.map((operator) => operator.publicKey),
-    operator_ids: operators.map((operator) => parseInt(operator.id)),
-    owner_address: ownerAddress as string,
+    keystorePassword: keystorePass,
+    operatorKeys: operators.map((operator) => operator.publicKey),
+    operatorIds: operators.map((operator) => parseInt(operator.id)),
+    ownerAddress: ownerAddress as string,
     nonce: nonce,
   });
 

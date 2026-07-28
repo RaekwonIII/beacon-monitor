@@ -9,7 +9,7 @@ const STORAGE_FILE = path.join(__dirname, "..", "validators.json");
 
 export async function loadValidatorStatuses(): Promise<StoredState> {
   try {
-    const fileExists = Bun.file(STORAGE_FILE).exists();
+    const fileExists = await Bun.file(STORAGE_FILE).exists();
     if (!fileExists) {
       return {};
     }
@@ -24,10 +24,10 @@ export async function loadValidatorStatuses(): Promise<StoredState> {
   }
 }
 
-export function saveValidatorStatuses(statuses: StoredState): void {
+export async function saveValidatorStatuses(statuses: StoredState): Promise<void> {
   try {
     const jsonString = JSON.stringify(statuses, null, 2);
-    Bun.write(STORAGE_FILE, jsonString);
+    await Bun.write(STORAGE_FILE, jsonString);
     console.log("💾 Saved validator statuses to validators.json");
   } catch (error) {
     throw new Error(`Failed to write validators.json: ${error}`);
