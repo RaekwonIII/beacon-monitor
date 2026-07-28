@@ -8,6 +8,7 @@ import {
 } from "./storage";
 import { findEnvVariable, initializeSSV } from "./utils";
 import { fetchValidators } from "./beacon-client";
+import { parseEther } from "viem";
 import path from "path";
 import { fileURLToPath } from "url";
 import { KeyShareMapping, KeyShareObj } from "./types";
@@ -26,7 +27,7 @@ function nextEpochTime(): string {
 
 async function loadKeyshares(keysharesFile: string): Promise<KeyShareObj[]> {
   try {
-    const fileExists = Bun.file(keysharesFile).exists();
+    const fileExists = await Bun.file(keysharesFile).exists();
     if (!fileExists) {
       throw new Error("keyshares.json file not found");
     }
@@ -54,6 +55,22 @@ export async function main(): Promise<void> {
       process.env.KEYSHARES_FILE,
       "KEYSHARES_FILE",
     );
+    // Optional ETH deposit sent with each bulkRegisterValidator call. Since the
+    // SSV protocol switched to ETH-denominated cluster balances, this is the
+    // msg.value (in wei) forwarded to the payable registration call.
+    // Prefer pre-funding the cluster separately and leaving this unset — see README.
+    const depositAmountEth = process.env.REGISTRATION_DEPOSIT_ETH?.trim();
+    const depositAmount = depositAmountEth
+      ? parseEther(depositAmountEth)
+      : 0n;
+    if (depositAmount === 0n) {
+      console.warn(
+        "⚠️  REGISTRATION_DEPOSIT_ETH is unset — registering validators with a 0 ETH deposit. " +
+          "Ensure the cluster is pre-funded; registering validators against an underfunded " +
+          "cluster can lead to liquidation.",
+      );
+    }
+
     const keyshares = await loadKeyshares(keysharesFile);
     const pubkeyToKeyshares = keyshares.reduce<KeyShareMapping>(
       (acc, keyshare) => {
@@ -80,7 +97,7 @@ export async function main(): Promise<void> {
         }
       }
 
-      saveValidatorStatuses(storedState);
+      await saveValidatorStatuses(storedState);
     } else {
       console.log("🔍 No pubkeys provided via CLI");
     }
@@ -92,17 +109,19 @@ export async function main(): Promise<void> {
           `📈 Total pending validators to monitor: ${pubkeys.length}`,
         );
         console.log("⏱️  Polling for new validator activations...");
+        // Snapshot the state before this poll so we can detect transitions
+        const previousState = { ...storedState };
         const response = await fetchValidators(beaconUrl, pubkeys);
         storedState = processFetchedValidators(response, storedState);
-        saveValidatorStatuses(storedState);
+        await saveValidatorStatuses(storedState);
 
         // Check for newly activated validators and register them
         let keysharesToRegister: KeySharesPayload[] = [];
         for (const [pubkey, status] of Object.entries(storedState)) {
-          // verify if any previously pending key has nowe become active
+          // verify if any previously pending key has now become active
           if (
             status === "active_ongoing" &&
-            storedState[pubkey] !== "active_ongoing"
+            previousState[pubkey] !== "active_ongoing"
           ) {
             // add these to the set of validators that need to be registered
             const keysharesPayload = pubkeyToKeyshares[pubkey];
@@ -110,7 +129,7 @@ export async function main(): Promise<void> {
               console.log(`⚠️  No keyshares found for pubkey: ${pubkey}`);
               continue;
             }
-            keysharesToRegister.push(keysharesPayload as KeySharesPayload);
+            keysharesToRegister.push(keysharesPayload as unknown as KeySharesPayload);
           }
         }
 
@@ -130,7 +149,7 @@ export async function main(): Promise<void> {
               .registerValidators({
                 args: {
                   keyshares: keysharesToRegister,
-                  depositAmount: 100000n, // Placeholder - actual deposit amount should be set based on requirements
+                  depositAmount,
                 },
               })
               .then((tx) => tx.wait());
@@ -150,7 +169,7 @@ export async function main(): Promise<void> {
         if (filterPendingOnly(storedState).length === 0) {
           console.log("✅ All pending validators have been activated!");
           console.log("💾 Clearing validators.json");
-          saveValidatorStatuses({});
+          await saveValidatorStatuses({});
           process.exit(0);
         }
 

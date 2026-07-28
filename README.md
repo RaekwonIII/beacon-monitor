@@ -62,6 +62,11 @@ bun run dev
 - `SUBGRAPH_ENDPOINT`: SSV subgraph endpoint
 - `SUBGRAPH_API_KEY`: SSV subgraph API key
 - `KEYSHARES_FILE`: Path to keyshares.json file (default: ./keyshares.json)
+- `REGISTRATION_DEPOSIT_ETH`: _Optional._ Amount of ETH (human-readable, e.g. `0.1`)
+  deposited into the cluster **with each registration call**. If unset, validators are
+  registered with a `0` ETH deposit and the tool logs a warning. See
+  [Funding the cluster](#funding-the-cluster) below — the recommended approach is to
+  leave this empty and pre-fund the cluster separately.
 
 ### Project Structure
 
@@ -135,6 +140,32 @@ The tool integrates with the SSV network for validator registration:
 - Automatically detects activated validators from beacon node
 - Registers validators with SSV network in bulk
 - Handles transaction management with SSV network
+
+### Funding the cluster
+
+SSV clusters must hold a balance to keep their validators operational. Under the
+current protocol this balance is denominated in **ETH**: the `bulkRegisterValidator`
+contract call is `payable`, and the SSV SDK forwards `REGISTRATION_DEPOSIT_ETH` as the
+`msg.value` of each registration.
+
+A cluster whose balance runs too low can be **liquidated**, so it must be kept funded.
+You have two options:
+
+1. **Pre-fund the cluster separately (recommended).** Deposit ETH into the cluster once
+   — manually via the [SSV web app](https://app.ssv.network/) or programmatically with
+   `sdk.clusters.deposit(...)` — sized to cover all the validators you plan to register.
+   Then leave `REGISTRATION_DEPOSIT_ETH` empty so registrations run with a `0` deposit
+   and don't repeatedly top up. This avoids sending ETH on every single registration and
+   makes the funded amount easy to reason about.
+
+2. **Deposit on every registration.** Set `REGISTRATION_DEPOSIT_ETH` to a per-call amount.
+   Note this ETH is attached to **each** `bulkRegisterValidator` call, so with many
+   activations it adds up quickly and the total deposited depends on how registrations
+   happen to be batched.
+
+> ⚠️ Registering validators against an underfunded cluster can lead to liquidation.
+> When `REGISTRATION_DEPOSIT_ETH` is unset, the tool logs a warning at startup as a
+> reminder to ensure the cluster is funded by other means.
 
 ## Logging Format
 
