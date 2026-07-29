@@ -30,7 +30,10 @@ export async function fetchValidators(
   });
 
   const queryString = queryParams.join(PARAM_DELIMITER);
-  const url = `${baseUrl}/${BEACON_API_VERSION}/beacon/states/${STATE_ID}/validators?${queryString}`;
+  // Strip trailing slashes from the base URL so we never emit a double slash
+  // (e.g. `http://host:5052//eth/v1/...`), which some beacon clients 404 on.
+  const normalizedBaseUrl = baseUrl.replace(/\/+$/, "");
+  const url = `${normalizedBaseUrl}/${BEACON_API_VERSION}/beacon/states/${STATE_ID}/validators?${queryString}`;
 
   console.log(`🔍 Fetching validators. Request url: ${url}`);
 
@@ -44,7 +47,12 @@ export async function fetchValidators(
     });
 
     if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
+      // Surface the beacon node's error body (usually `{ code, message }`)
+      // so a 404/400 is actionable instead of an opaque status code.
+      const body = await response.text().catch(() => "");
+      throw new Error(
+        `HTTP error! status: ${response.status}${body ? ` - ${body}` : ""}`,
+      );
     }
 
     const data = await response.json() as ValidatorResponse;
