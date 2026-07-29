@@ -25,6 +25,24 @@ function nextEpochTime(): string {
   return nextEpoch.toLocaleTimeString();
 }
 
+function normalizeKeyshare(share: any): KeyShareObj {
+  // Standard SSV keyshares file entries wrap the payload as { data, payload }.
+  const payload = share && "payload" in share ? share.payload : share;
+  if (
+    !payload ||
+    typeof payload.sharesData !== "string" ||
+    typeof payload.publicKey !== "string" ||
+    !Array.isArray(payload.operatorIds)
+  ) {
+    throw new Error("Unrecognized keyshare entry shape in keyshares file");
+  }
+  return {
+    sharesData: payload.sharesData,
+    publicKey: payload.publicKey,
+    operatorIds: payload.operatorIds,
+  };
+}
+
 async function loadKeyshares(keysharesFile: string): Promise<KeyShareObj[]> {
   try {
     const fileExists = await Bun.file(keysharesFile).exists();
@@ -35,7 +53,16 @@ async function loadKeyshares(keysharesFile: string): Promise<KeyShareObj[]> {
     const content = await Bun.file(keysharesFile).text();
     const data = JSON.parse(content);
 
-    return data;
+    // Accept both a bare array (this repo's `generate` output) and the standard
+    // SSV keyshares file object `{ version, createdAt, shares: [...] }`.
+    const shares = Array.isArray(data) ? data : data?.shares;
+    if (!Array.isArray(shares)) {
+      throw new Error(
+        "keyshares file must be an array or an object with a `shares` array",
+      );
+    }
+
+    return shares.map(normalizeKeyshare);
   } catch (error) {
     console.error("Failed to read keyshares.json:", error);
     throw new Error(
