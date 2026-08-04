@@ -6,17 +6,24 @@ import {
   processFetchedValidators,
   filterPendingOnly,
 } from "./storage";
-import { findEnvVariable, initializeSSV } from "./utils";
+import {
+  chunk,
+  findEnvVariable,
+  initializeSSV,
+  resolveRegistrationBatchLimit,
+  waitForRegistrationsIndexed,
+} from "./utils";
 import { fetchValidators } from "./beacon-client";
 import { parseEther } from "viem";
 import path from "path";
 import { fileURLToPath } from "url";
 import { KeyShareMapping, KeyShareObj } from "./types";
-import { KeySharesPayload } from "@ssv-labs/ssv-sdk/dist/libs/ssv-keys/KeyShares/KeySharesData/KeySharesPayload";
 
 const __filename = fileURLToPath(import.meta.url);
 export const __dirname = path.dirname(__filename);
 const EPOCH_LENGHT_MILLISECONDS = 32 * 12 * 1000;
+// The Graph's default page size, which the SDK's validator query relies on.
+const SUBGRAPH_PAGE_SIZE = 100;
 
 
 function nextEpochTime(): string {
@@ -106,18 +113,21 @@ export async function main(): Promise<void> {
       },
       {},
     );
-    let pubkeys = keyshares.map((k) => k.publicKey);
+    // Every pubkey we hold a keyshare for, deduplicated. Stable for the whole
+    // run, unlike the per-poll list of validators still waiting to activate.
+    const trackedPubkeys = Object.keys(pubkeyToKeyshares) as `0x${string}`[];
+    const registrationBatchLimit = resolveRegistrationBatchLimit(keyshares);
 
     console.log("📊 beacon-monitor starting...");
     console.log("🔗 Beacon node:", beaconUrl);
 
     let storedState = await loadValidatorStatuses();
 
-    if (pubkeys.length > 0) {
-      console.log(`📋 Initial pubkeys: ${pubkeys.length}`);
+    if (trackedPubkeys.length > 0) {
+      console.log(`📋 Initial pubkeys: ${trackedPubkeys.length}`);
       console.log("🔍 Searching for last stored validators state");
 
-      for (const pubkey of pubkeys) {
+      for (const pubkey of trackedPubkeys) {
         if (!storedState.hasOwnProperty(pubkey)) {
           console.log(`✨ Added new validator to monitoring: ${pubkey}`);
           storedState[pubkey] = "pending_queued";
@@ -126,37 +136,53 @@ export async function main(): Promise<void> {
 
       await saveValidatorStatuses(storedState);
     } else {
-      console.log("🔍 No pubkeys provided via CLI");
+      console.log("🔍 No keyshares found in keyshares file");
     }
+
+    // Pubkeys confirmed registered on SSV. Kept in memory only: it is re-derived
+    // from chain on the next poll, so a restart costs one extra query and there
+    // is no on-disk state to migrate.
+    const registeredOnSsv = new Set<string>();
+    const isRegistered = (pubkey: string) =>
+      registeredOnSsv.has(pubkey.toLowerCase());
 
     while (true) {
       try {
-        pubkeys = filterPendingOnly(storedState);
+        const pendingPubkeys = filterPendingOnly(storedState);
         console.log(
-          `📈 Total pending validators to monitor: ${pubkeys.length}`,
+          `📈 Total pending validators to monitor: ${pendingPubkeys.length}`,
         );
-        console.log("⏱️  Polling for new validator activations...");
-        // Snapshot the state before this poll so we can detect transitions
-        const previousState = { ...storedState };
-        const response = await fetchValidators(beaconUrl, pubkeys);
-        storedState = processFetchedValidators(response, storedState);
-        await saveValidatorStatuses(storedState);
 
-        // Check for newly activated validators and register them
-        let keysharesToRegister: KeySharesPayload[] = [];
-        for (const [pubkey, status] of Object.entries(storedState)) {
-          // verify if any previously pending key has now become active
-          if (
-            status === "active_ongoing" &&
-            previousState[pubkey] !== "active_ongoing"
-          ) {
-            // add these to the set of validators that need to be registered
-            const keysharesPayload = pubkeyToKeyshares[pubkey];
-            if (!keysharesPayload) {
-              console.log(`⚠️  No keyshares found for pubkey: ${pubkey}`);
-              continue;
+        if (pendingPubkeys.length > 0) {
+          console.log("⏱️  Polling for new validator activations...");
+          const response = await fetchValidators(beaconUrl, pendingPubkeys);
+          storedState = processFetchedValidators(response, storedState);
+          await saveValidatorStatuses(storedState);
+        }
+
+        // Which validators still need registering is derived from on-chain state
+        // rather than from a local status transition, so a registration that
+        // failed is retried on the next poll instead of being dropped.
+        const activated = trackedPubkeys.filter(
+          (pubkey) =>
+            storedState[pubkey] === "active_ongoing" && !isRegistered(pubkey),
+        );
+
+        const keysharesToRegister: KeyShareObj[] = [];
+        if (activated.length > 0) {
+          // The subgraph query takes no `first` argument, so it returns at most
+          // one default-sized page. Paging keeps ids beyond that page from
+          // looking unregistered and being submitted again.
+          for (const ids of chunk(activated, SUBGRAPH_PAGE_SIZE)) {
+            const { validators } = await sdk.api.getValidators({ ids });
+            for (const validator of validators) {
+              registeredOnSsv.add(validator.id.toLowerCase());
             }
-            keysharesToRegister.push(keysharesPayload as unknown as KeySharesPayload);
+          }
+
+          for (const pubkey of activated) {
+            if (isRegistered(pubkey)) continue;
+            keysharesToRegister.push(pubkeyToKeyshares[pubkey]!);
           }
         }
 
@@ -166,35 +192,86 @@ export async function main(): Promise<void> {
             `✅ Found ${keysharesToRegister.length} activated validators to register`,
           );
 
-          try {
+          // Split into transaction-sized batches. Each batch sends its own
+          // REGISTRATION_DEPOSIT_ETH, so the total deposited scales with the
+          // number of batches.
+          const batches = chunk(keysharesToRegister, registrationBatchLimit);
+          if (batches.length > 1) {
             console.log(
-              `🔄 Registering ${keysharesToRegister.length} validators with SSV network...`,
+              `📦 Splitting into ${batches.length} transactions (max ${registrationBatchLimit} validators each)`,
             );
+          }
 
-            // Register the validators in bulk
-            const txnReceipt = await sdk.clusters
-              .registerValidators({
-                args: {
-                  keyshares: keysharesToRegister,
-                  depositAmount,
-                },
-              })
-              .then((tx) => tx.wait());
+          for (const [batchIndex, batch] of batches.entries()) {
+            try {
+              console.log(
+                `🔄 Registering ${batch.length} validators with SSV network...`,
+              );
 
-            console.log(
-              `✅ Successfully registered validators, tx hash: ${txnReceipt.transactionHash}`,
-            );
-          } catch (regError) {
-            console.error(
-              `❌ Failed to register validators:`,
-              regError instanceof Error ? regError.message : String(regError),
-            );
+              const txnReceipt = await sdk.clusters
+                .registerValidators({
+                  args: {
+                    keyshares: batch,
+                    depositAmount,
+                  },
+                })
+                .then((tx) => tx.wait());
+
+              // A reverted transaction still resolves the receipt, so an
+              // explicit status check is the only thing separating success
+              // from failure.
+              if (txnReceipt.status !== "success") {
+                throw new Error(
+                  `transaction reverted (tx: ${txnReceipt.transactionHash})`,
+                );
+              }
+
+              for (const keyshare of batch) {
+                registeredOnSsv.add(keyshare.publicKey.toLowerCase());
+              }
+
+              console.log(
+                `✅ Successfully registered validators, tx hash: ${txnReceipt.transactionHash}`,
+              );
+
+              // The next batch reads the cluster snapshot from the subgraph, and
+              // the contract rejects it once this batch has changed on-chain
+              // state, so wait for indexing to catch up before continuing.
+              if (batchIndex < batches.length - 1) {
+                const indexed = await waitForRegistrationsIndexed(
+                  sdk,
+                  batch.map((keyshare) => keyshare.publicKey),
+                );
+                if (!indexed) {
+                  console.warn(
+                    "⚠️  Subgraph has not indexed the last registration yet — " +
+                      "deferring the remaining batches to the next poll.",
+                  );
+                  break;
+                }
+              }
+            } catch (regError) {
+              // Abandon the remaining batches rather than pressing on. Keyshares
+              // are bound to sequential owner nonces, so a later batch cannot
+              // land until this one does, and registering it out of order would
+              // succeed on-chain while producing shares the operators reject.
+              console.error(
+                `❌ Failed to register validators (will retry on next poll):`,
+                regError instanceof Error ? regError.message : String(regError),
+              );
+              break;
+            }
           }
         }
 
-        // if after this last polling there are no remaining non-activated validators, exit
-        if (filterPendingOnly(storedState).length === 0) {
-          console.log("✅ All pending validators have been activated!");
+        // Exit only once every tracked validator is both activated and registered.
+        // Exiting on activation alone would strand validators whose registration
+        // failed, since clearing validators.json loses the record of them.
+        const unregistered = trackedPubkeys.filter(
+          (pubkey) => !isRegistered(pubkey),
+        );
+        if (filterPendingOnly(storedState).length === 0 && unregistered.length === 0) {
+          console.log("✅ All tracked validators are activated and registered!");
           console.log("💾 Clearing validators.json");
           await saveValidatorStatuses({});
           process.exit(0);

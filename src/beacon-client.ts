@@ -1,17 +1,10 @@
-import { ValidatorResponse, StoredState , Status } from "./types";
+import { ValidatorResponse } from "./types";
 
 const BEACON_API_VERSION = "eth/v1";
 const STATE_ID = "head";
 const PARAM_DELIMITER = "&";
 const STATUS_PARAM = "status";
 const ID_PARAM = "id";
-
-interface FetchedValidators {
-  [pubkey: string]: {
-    status: Status;
-    activation_epoch: number;
-  };
-}
 
 export async function fetchValidators(
   baseUrl: string,
@@ -61,24 +54,4 @@ export async function fetchValidators(
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to fetch validators: ${message}`);
   }
-}
-
-export function findActivatedValidators(
-  storedState: StoredState,
-  fetchedValidators: FetchedValidators
-): { pubkey: string; activation_epoch: number }[] {
-  const activations: { pubkey: string; activation_epoch: number }[] = [];
-
-  for (const [pubkey, newStatus] of Object.entries(fetchedValidators)) {
-    const oldStatus = storedState[pubkey];
-
-    if (oldStatus && oldStatus === "pending_queued" && newStatus.status === "active_ongoing") {
-      activations.push({
-        pubkey,
-        activation_epoch: newStatus.activation_epoch,
-      });
-    }
-  }
-
-  return activations;
 }
