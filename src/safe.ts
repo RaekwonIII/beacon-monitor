@@ -52,15 +52,33 @@ export interface SafeTxService {
   confirmTransaction(safeTxHash: string, signature: string): Promise<unknown>;
 }
 
-/** The service 404s for a transaction it has never seen, which is not an error. */
+/** api-kit reports HTTP failures as an error carrying the status code. */
+function isNotFound(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { statusCode?: unknown }).statusCode === 404
+  );
+}
+
+/**
+ * Look up an existing proposal, treating only "never seen it" as absence.
+ *
+ * Swallowing every failure here would be worse than useless: an auth,
+ * rate-limit or outage response would look like "no proposal yet", so we would
+ * propose a duplicate and lose sight of the confirmations already collected.
+ */
 async function findProposal(
   service: SafeTxService,
   safeTxHash: string,
 ): Promise<SafeMultisigTransactionResponse | undefined> {
   try {
     return await service.getTransaction(safeTxHash);
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (isNotFound(error)) {
+      return undefined;
+    }
+    throw error;
   }
 }
 

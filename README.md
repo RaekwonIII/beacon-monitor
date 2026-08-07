@@ -304,6 +304,37 @@ transaction hash and abandon the approvals already collected. If a co-signer
 executes the transaction elsewhere, the monitor notices on the next poll and
 moves on.
 
+### Keyshares are registered in nonce order
+
+`generate` stamps each keyshare with a consecutive owner nonce, and SSV checks a
+registration against the owner's nonce at that position. Registering them out of
+order therefore produces a transaction that succeeds while the operators reject
+the shares — validators that exist on-chain but never attest.
+
+The monitor registers only an unbroken run in nonce order. If a later validator
+activates first, it waits and says so:
+
+```
+⏳ Holding back 1 activated validator(s): keyshares carry sequential owner
+   nonces, so 0xabc… has to be registered first.
+```
+
+Two situations make it stop and ask you to regenerate rather than guess:
+
+- **A registration happened out of order** — some entry is registered while an
+  earlier one is not, so the remaining shares no longer line up with the nonces
+  they were signed for.
+- **The recorded nonces have a gap.**
+
+Both can occasionally be benign — a nonce may have been consumed by a
+registration made outside this file, leaving the rest still valid. Proving that
+requires reconciling every recorded nonce against the owner's live nonce, so the
+monitor takes the safe side and refuses. Regenerating keyshares for the
+unregistered validators is inexpensive and always resolves it.
+
+Files that record no owner nonce (the plain array `generate` writes) are taken
+in file order, which is the order they were generated in.
+
 ### Limitations
 
 - **Requires Safe 1.3.0 or newer.** Older versions can report a failed

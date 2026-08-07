@@ -14,6 +14,7 @@ import {
   initializeSSV,
   resolveRegistrationBatchLimit,
   resolveSafeAddress,
+  refreshRegistrations,
   resolveSafeTxServiceUrl,
   waitForRegistrationsIndexed,
 } from "./utils";
@@ -21,10 +22,14 @@ import { eoaRegistrar, safeRegistrar, type Registrar } from "./submitter";
 import { assertSafeUsable, connectSafe, type SafeTxService } from "./safe";
 import SafeApiKit from "@safe-global/api-kit";
 import { fetchValidators } from "./beacon-client";
-import { loadKeyshares, readKeysharesOwner } from "./keyshares";
+import {
+  loadKeyshares,
+  readKeysharesOwner,
+  selectRegistrationPrefix,
+} from "./keyshares";
 import { formatEther, parseEther } from "viem";
 import path from "path";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import { KeyShareMapping, KeyShareObj } from "./types";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -221,6 +226,7 @@ export async function main(): Promise<void> {
     // restarting the monitor mid-approval abandons that Safe transaction and
     // starts a new one; the operator can still execute the old one by hand.
     let pendingSafeBatch: KeyShareObj[] | undefined;
+    let warnedOutOfOrder = false;
 
     while (true) {
       try {
@@ -236,30 +242,36 @@ export async function main(): Promise<void> {
           await saveValidatorStatuses(storedState);
         }
 
-        // Which validators still need registering is derived from on-chain state
-        // rather than from a local status transition, so a registration that
-        // failed is retried on the next poll instead of being dropped.
-        const activated = trackedPubkeys.filter(
-          (pubkey) =>
-            storedState[pubkey] === "active_ongoing" && !isRegistered(pubkey),
+        // Registration state comes from chain rather than a local status
+        // transition, so a registration that failed is retried on the next poll
+        // instead of being dropped.
+        await refreshRegistrations(sdk, trackedPubkeys, registeredOnSsv, SUBGRAPH_PAGE_SIZE);
+
+        // Nonce order, not activation order, decides what may be sent: see
+        // selectRegistrationPrefix.
+        const prefix = selectRegistrationPrefix(
+          keyshares,
+          isRegistered,
+          (pubkey) => storedState[pubkey as `0x${string}`] === "active_ongoing",
         );
-
-        const keysharesToRegister: KeyShareObj[] = [];
-        if (activated.length > 0) {
-          // The subgraph query takes no `first` argument, so it returns at most
-          // one default-sized page. Paging keeps ids beyond that page from
-          // looking unregistered and being submitted again.
-          for (const ids of chunk(activated, SUBGRAPH_PAGE_SIZE)) {
-            const { validators } = await sdk.api.getValidators({ ids });
-            for (const validator of validators) {
-              registeredOnSsv.add(validator.id.toLowerCase());
-            }
-          }
-
-          for (const pubkey of activated) {
-            if (isRegistered(pubkey)) continue;
-            keysharesToRegister.push(pubkeyToKeyshares[pubkey]!);
-          }
+        if (prefix.outOfOrder && !warnedOutOfOrder) {
+          warnedOutOfOrder = true;
+          console.error(
+            `❌ ${prefix.outOfOrder} is registered while an earlier keyshare is ` +
+              `not. Each registration consumes the owner's next nonce, so the ` +
+              `remaining shares in ${keysharesFile} no longer match the nonces ` +
+              `they were signed for. Regenerate the keyshares for the ` +
+              `unregistered validators against the owner's current nonce; ` +
+              `nothing further will be registered from this file.`,
+          );
+        }
+        const keysharesToRegister = prefix.toRegister;
+        if (prefix.deferred > 0) {
+          console.log(
+            `⏳ Holding back ${prefix.deferred} activated validator(s): keyshares ` +
+              `carry sequential owner nonces, so ${prefix.blockedBy} has to be ` +
+              `registered first.`,
+          );
         }
 
         // A co-signer can execute a pending Safe transaction elsewhere. Once any
@@ -399,4 +411,8 @@ export async function main(): Promise<void> {
   }
 }
 
-await main();
+// Only run when executed directly, so the module can be imported under test.
+// Compares URLs rather than using import.meta.main, which Node 20 lacks.
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  await main();
+}

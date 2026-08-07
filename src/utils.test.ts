@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   chunk,
   resolveChain,
+  refreshRegistrations,
   resolveRegistrationBatchLimit,
   waitForRegistrationsIndexed,
 } from "./utils";
@@ -177,5 +178,62 @@ describe("resolveChain", () => {
   test("requires CHAIN to be set", () => {
     delete process.env.CHAIN;
     expect(() => resolveChain()).toThrow(/CHAIN environment variable/);
+  });
+});
+
+describe("refreshRegistrations", () => {
+  function reader(registeredIds: string[]) {
+    const asked: string[][] = [];
+    return {
+      asked,
+      api: {
+        getValidators: async ({ ids }: { ids: `0x${string}`[] }) => {
+          asked.push(ids);
+          return {
+            validators: ids
+              .filter((id) => registeredIds.includes(id.toLowerCase()))
+              .map((id) => ({ id })),
+          };
+        },
+      },
+    };
+  }
+
+  // The regression this guards: a validator can be registered on SSV before it
+  // activates on the beacon chain. Querying only activated validators made that
+  // look like an unregistered nonce gap, stalling everything behind it.
+  test("asks about every tracked validator, not only the activated ones", async () => {
+    const r = reader(["0xaa"]);
+    const registered = new Set<string>();
+    await refreshRegistrations(r, ["0xaa", "0xbb"], registered);
+
+    expect(r.asked).toEqual([["0xaa", "0xbb"]]);
+    expect([...registered]).toEqual(["0xaa"]);
+  });
+
+  test("does not re-ask about validators already known to be registered", async () => {
+    const r = reader(["0xbb"]);
+    const registered = new Set<string>(["0xaa"]);
+    await refreshRegistrations(r, ["0xaa", "0xbb"], registered);
+
+    expect(r.asked).toEqual([["0xbb"]]);
+    expect([...registered].sort()).toEqual(["0xaa", "0xbb"]);
+  });
+
+  test("pages so ids beyond one page are not silently missed", async () => {
+    const r = reader([]);
+    await refreshRegistrations(
+      r,
+      ["0xaa", "0xbb", "0xcc"] as `0x${string}`[],
+      new Set(),
+      2,
+    );
+    expect(r.asked).toEqual([["0xaa", "0xbb"], ["0xcc"]]);
+  });
+
+  test("makes no query when everything is already known", async () => {
+    const r = reader([]);
+    await refreshRegistrations(r, ["0xaa"], new Set(["0xaa"]));
+    expect(r.asked).toEqual([]);
   });
 });

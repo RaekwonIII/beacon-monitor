@@ -254,12 +254,21 @@ describe("assertSafeUsable", () => {
   });
 });
 
-function txService(existing?: { confirmations: { owner: string }[] }) {
+/** api-kit surfaces HTTP failures as an error carrying `statusCode`. */
+function httpError(statusCode: number, message: string) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+function txService(
+  existing?: { confirmations: { owner: string }[] },
+  failWith?: Error,
+) {
   const calls = { proposed: 0, confirmed: 0 };
   const service: SafeTxService = {
     async getTransaction() {
+      if (failWith) throw failWith;
       // The service 404s for a transaction it has never seen.
-      if (!existing) throw new Error("404 Not Found");
+      if (!existing) throw httpError(404, "Not Found");
       return existing as never;
     },
     async proposeTransaction() {
@@ -344,6 +353,21 @@ describe("submitViaSafe with a Transaction Service", () => {
 
     expect(svc.proposed + svc.confirmed).toBe(0);
     expect(result.executed).toBe(false);
+  });
+
+  // Treating an outage or auth failure as "no proposal yet" would re-propose a
+  // duplicate and lose sight of confirmations already collected.
+  test.each([
+    [401, "Unauthorized"],
+    [429, "Too Many Requests"],
+    [503, "Service Unavailable"],
+  ])("propagates a %p from the service instead of assuming no proposal", async (code, msg) => {
+    const { safe } = makeSafe({ threshold: 2 });
+    const { service } = txService(undefined, httpError(code as number, msg as string));
+
+    await expect(submitViaSafe(safe, receipts(), call, service)).rejects.toThrow(
+      msg as string,
+    );
   });
 
   test("a 1-of-1 Safe still executes directly, never touching the service", async () => {

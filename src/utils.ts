@@ -89,6 +89,31 @@ interface ValidatorIndexReader {
 }
 
 /**
+ * Record which tracked validators the subgraph already knows are registered.
+ *
+ * Deliberately covers every tracked validator, not just the activated ones: SSV
+ * registration does not require beacon-chain activation, so an entry can be
+ * registered while still pending. Mistaking that for an unregistered gap would
+ * stall nonce ordering and hold back every validator behind it.
+ */
+export async function refreshRegistrations(
+  sdk: ValidatorIndexReader,
+  tracked: `0x${string}`[],
+  registered: Set<string>,
+  pageSize = 100,
+): Promise<void> {
+  const unknown = tracked.filter(
+    (pubkey) => !registered.has(pubkey.toLowerCase()),
+  );
+  for (const ids of chunk(unknown, pageSize)) {
+    const { validators } = await sdk.api.getValidators({ ids });
+    for (const validator of validators) {
+      registered.add(validator.id.toLowerCase());
+    }
+  }
+}
+
+/**
  * Wait until the subgraph reports the given validators as registered.
  *
  * `registerValidators` re-reads the cluster snapshot from the subgraph on every
