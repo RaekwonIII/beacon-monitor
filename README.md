@@ -164,6 +164,85 @@ SAFE_ADDRESS=0xYourSafeAddress
 Everything else — beacon polling, activation detection, batching, retries —
 behaves identically. Leaving `SAFE_ADDRESS` unset changes nothing.
 
+### Setting it up, start to finish
+
+**Before you begin**
+
+- A Safe deployed on `mainnet` or `hoodi`, version **1.3.0 or newer**
+- The `PRIVATE_KEY` you run with must be **one of that Safe's owners**, funded
+  with ETH for gas
+- The Safe itself funded with ETH, if you set `REGISTRATION_DEPOSIT_ETH` — the
+  deposit leaves the Safe's balance, not the signer's
+- Validators already deposited (32 ETH each) via the Ethereum launchpad
+- The keystore files for those validators, and their password
+- Your chosen SSV operator IDs (4, 7, 10 or 13 of them)
+- A subgraph API key
+
+**1. Install**
+
+```bash
+bun install
+cp .env.example .env
+```
+
+**2. Configure `.env`**
+
+```bash
+BEACON_NODE_URL=https://your-beacon-node
+CHAIN=mainnet
+RPC_URL=https://your-execution-rpc
+PRIVATE_KEY=0x...                    # an OWNER of the Safe
+SAFE_ADDRESS=0xYourSafe              # this switches on Safe mode
+SUBGRAPH_ENDPOINT=https://...
+SUBGRAPH_API_KEY=...
+KEYSHARES_FILE=./keyshares.json
+REGISTRATION_DEPOSIT_ETH=            # optional; see Funding the cluster
+```
+
+For a threshold above 1, also set `SAFE_TX_SERVICE_URL` (and `SAFE_API_KEY` on
+mainnet) so co-signers can approve in the Safe app — see
+[Co-signing in the Safe app](#co-signing-in-the-safe-app).
+
+**3. Generate keyshares owned by the Safe**
+
+`OWNER_ADDRESS` must be the **Safe**, not your wallet. This is the one step
+that silently breaks validators if you get it wrong.
+
+```bash
+OWNER_ADDRESS=0xYourSafe \
+KEYSTORE_DIR=./keystores \
+KEYSTORE_PASS=your-keystore-password \
+OPERATOR_IDS=1,2,3,4 \
+  bun run generate
+```
+
+**4. Start the monitor**
+
+```bash
+bun run monitor
+```
+
+It prints the Safe, the signer, the threshold and the Safe's balance, and
+refuses to start on a misconfiguration. Then it polls once per epoch and
+registers each validator as it activates.
+
+**5. Only if your threshold is above 1**
+
+Each registration appears in the Safe app for the other owners to approve.
+Watch for:
+
+```
+⏸️  Awaiting Safe co-signers: 1/2 approvals.
+   Safe tx hash: 0x...
+```
+
+The monitor has already signed as one owner. The remaining owners open the Safe
+app, find the transaction in the queue and confirm it — a signature, no gas.
+Once the threshold is met it executes, either from the app or on the monitor's
+next poll.
+
+The monitor keeps running throughout; nothing else is required of you.
+
 ### What changes in Safe mode
 
 | | EOA mode | Safe mode |
@@ -211,11 +290,13 @@ but falls back to on-chain approvals (see Limitations).
 
 - **1-of-N** — each registration is a single transaction: the monitor signs and
   executes it immediately.
-- **N-of-M** — the monitor records an on-chain approval and reports the
-  transaction as pending. It re-submits the same batch unchanged on every poll
-  (so approvals accumulate against a stable Safe transaction hash) and executes
-  as soon as the threshold is met. It does not re-approve what it already
-  approved, so waiting costs no extra gas.
+- **N-of-M** — the monitor signs, publishes the transaction to the Safe app (or
+  approves on-chain if no Transaction Service is configured), and reports it as
+  pending. It re-submits the same batch unchanged on every poll, so approvals
+  accumulate against a stable Safe transaction hash, and executes as soon as the
+  threshold is met. It never signs the same transaction twice, so waiting costs
+  nothing. Either the monitor or an owner in the Safe app can perform the final
+  execution — whichever happens first.
 
 While a batch is awaiting co-signers the monitor holds it rather than folding in
 newly activated validators, because changing the batch would change the Safe
@@ -230,7 +311,7 @@ moves on.
 - **Without a Transaction Service, co-signers cannot use the Safe app.**
   Approvals fall back to on-chain `approveHash`, which costs each approver gas
   and never appears in the app; the hash is printed in the logs so they can
-  approve it manually. Set `SAFE_TX_SERVICE_URL` to avoid this — see below.
+  approve it manually. Set `SAFE_TX_SERVICE_URL` to avoid this — see Co-signing in the Safe app.
 - **A restart while a transaction is awaiting co-signers abandons it.** The
   pending batch is held in memory. The monitor will start a fresh Safe
   transaction; the old one can still be executed manually if it reaches its
