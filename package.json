@@ -7,9 +7,9 @@
     "beacon-monitor": "./dist/main.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "bun test",
+    "test": "bun test src/",
     "monitor": "bun src/main.ts",
     "generate": "bun src/generate.ts",
     "deposit": "bun src/deposit.ts",
@@ -30,6 +30,9 @@
     "typescript": "^5"
   },
   "dependencies": {
+    "@safe-global/api-kit": "^5",
+    "@safe-global/protocol-kit": "^8",
+    "@safe-global/types-kit": "^4",
     "@ssv-labs/ssv-sdk": "^1.0.2",
     "viem": "^2.45.1"
   }

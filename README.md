@@ -2,12 +2,12 @@
 
 A TypeScript validator monitor for Ethereum beacon nodes built with [Bun](https://bun.sh) that integrates with the SSV (Secret Shared Validators) network to automatically register validators after activation.
 
-This tool monitors validator status and polls every beacon chain epoch (6 minutes) to track activation epochs and other validator metadata. Upon validator activation, it automatically registers them with the SSV network.
+This tool monitors validator status and polls once per beacon chain epoch (~6.4 minutes) to track activation epochs and other validator metadata. Upon validator activation, it automatically registers them with the SSV network.
 
 ## Features
 
 - ✅ Lightweight monitoring tool for validator public keys
-- ✅ Polls every epoch (43200 seconds = 12 minutes)
+- ✅ Polls once per epoch (384 seconds ≈ 6.4 minutes)
 - ✅ Persistent storage in `validators.json`
 - ✅ Supports multiple beacon nodes (Lighthouse, Teku, Prysm, Nimbus, Lodestar)
 - ✅ Automatically filters out already activated validators
@@ -57,7 +57,12 @@ bun run monitor
   - Format: `http://your-node:5052`
 
 **SSV Configuration** (needed for automatic registration):
-- `PRIVATE_KEY`: Wallet private key for SSV registration
+- `PRIVATE_KEY`: Private key that signs and pays for registration transactions.
+  In Safe mode this must be a key belonging to one of the Safe's owners — the
+  cluster owner is then the Safe, not this key. See
+  [Safe (multi-sig) mode](#safe-multi-sig-mode).
+- `SAFE_ADDRESS`: _Optional._ Register through a Safe multi-sig instead of the
+  EOA. Leaving it unset keeps the existing EOA behaviour unchanged.
 - `CHAIN`: Ethereum network. Must be exactly `mainnet` or `hoodi` — any other
   value (including a different case, e.g. `Mainnet`) is rejected at startup.
 - `RPC_URL`: _Optional but recommended._ Execution-layer JSON-RPC endpoint. If
@@ -121,14 +126,15 @@ The tool monitors validators with the following workflow:
 
 1. **Startup**: Load validators from keyshares.json file
 2. **Storage**: Save validators to `validators.json` with status `pending_queued`
-3. **Polling**: Every 12 minutes, fetch validator statuses from beacon node API
+3. **Polling**: Once per epoch (~6.4 minutes), fetch validator statuses from the beacon node API
 4. **Status Comparison**: Compare new statuses with stored statuses
-5. **Activation Detection**: When `pending_queued` → `active_ongoing`:
-   - Log in format: `✅ Activated: pubkey: 0x..., activation_epoch: 16141`
-   - Register validator with SSV network using keyshares
-   - Remove validator from next poll
-   - Update `validators.json`
-6. **Complete Monitoring**: When all validators are activated, clear `validators.json` and exit
+5. **Registration**: For each validator the beacon chain reports as active, ask
+   the SSV subgraph whether it is already registered, and register those that are
+   not. Because this is derived from on-chain state rather than from a one-off
+   status change, a registration that fails is retried on the next poll instead
+   of being lost.
+6. **Complete Monitoring**: Once every tracked validator is both activated *and*
+   registered, clear `validators.json` and exit
 
 ### API Endpoint
 
@@ -144,6 +150,106 @@ This endpoint returns validator statuses and metadata including:
 - `balance`: Current validator balance
 - `exit_epoch`: Epoch when validator will exit
 - `withdrawable_epoch`: Epoch when validator can withdraw
+
+## Safe (multi-sig) mode
+
+By default the monitor registers validators directly from the EOA behind
+`PRIVATE_KEY`. Setting `SAFE_ADDRESS` switches it to register through a
+[Safe](https://safe.global) instead, making the Safe the SSV cluster owner.
+
+```bash
+SAFE_ADDRESS=0xYourSafeAddress
+```
+
+Everything else — beacon polling, activation detection, batching, retries —
+behaves identically. Leaving `SAFE_ADDRESS` unset changes nothing.
+
+### What changes in Safe mode
+
+| | EOA mode | Safe mode |
+|---|---|---|
+| SSV cluster owner | the `PRIVATE_KEY` address | the Safe |
+| `PRIVATE_KEY` is | the owner | **an owner of the Safe**, which signs and pays gas |
+| Registration deposit comes from | the EOA | **the Safe's balance** |
+| Keyshares must be generated for | the EOA address | **the Safe address** |
+
+### Keyshares must belong to the Safe
+
+This is the easiest thing to get wrong. Keyshares are cryptographically bound to
+an owner address and nonce at generation time. Keyshares generated for your EOA
+and then registered through a Safe **will register on-chain but produce shares
+the operators cannot use**, leaving validators that never attest.
+
+Generate them for the Safe:
+
+```bash
+OWNER_ADDRESS=0xYourSafeAddress bun run generate
+```
+
+The monitor checks this at startup and refuses to run on a mismatch — but only
+when the keyshares file records its owner. Files produced by the SSV web app do;
+the plain array written by `bun run generate` does not, so for those the check
+is skipped and a notice is logged instead.
+
+### Co-signing in the Safe app
+
+For a threshold above 1, set `SAFE_TX_SERVICE_URL` so the monitor publishes each
+transaction to a Safe Transaction Service. It then appears in the Safe app, and
+the other owners approve there with a free off-chain signature; the monitor
+executes as soon as the threshold is met.
+
+| Chain | Service |
+|---|---|
+| Mainnet | Used automatically (`api.safe.global`). Needs `SAFE_API_KEY` |
+| Hoodi | Safe does not serve Hoodi. Use a community service, e.g. `https://transaction-ethereum-hoodi.safe.protofire.io/api` (app: <https://app.safe.protofire.io>). No API key |
+
+`SAFE_API_KEY` is required only by `api.safe.global`; self-hosted and community
+services do not use one. Without any service configured the monitor still works,
+but falls back to on-chain approvals (see Limitations).
+
+### Thresholds
+
+- **1-of-N** — each registration is a single transaction: the monitor signs and
+  executes it immediately.
+- **N-of-M** — the monitor records an on-chain approval and reports the
+  transaction as pending. It re-submits the same batch unchanged on every poll
+  (so approvals accumulate against a stable Safe transaction hash) and executes
+  as soon as the threshold is met. It does not re-approve what it already
+  approved, so waiting costs no extra gas.
+
+While a batch is awaiting co-signers the monitor holds it rather than folding in
+newly activated validators, because changing the batch would change the Safe
+transaction hash and abandon the approvals already collected. If a co-signer
+executes the transaction elsewhere, the monitor notices on the next poll and
+moves on.
+
+### Limitations
+
+- **Requires Safe 1.3.0 or newer.** Older versions can report a failed
+  registration as a successful transaction, so the monitor refuses to use them.
+- **Without a Transaction Service, co-signers cannot use the Safe app.**
+  Approvals fall back to on-chain `approveHash`, which costs each approver gas
+  and never appears in the app; the hash is printed in the logs so they can
+  approve it manually. Set `SAFE_TX_SERVICE_URL` to avoid this — see below.
+- **A restart while a transaction is awaiting co-signers abandons it.** The
+  pending batch is held in memory. The monitor will start a fresh Safe
+  transaction; the old one can still be executed manually if it reaches its
+  threshold.
+- **Other activity on the Safe or cluster can orphan pending approvals.** The
+  monitor holds the batch steady, but the Safe transaction hash also depends on
+  the Safe's nonce and the SSV cluster snapshot. If another Safe transaction
+  executes, or the cluster changes, the next poll builds a different hash and
+  approvals already gathered no longer apply — owners have to approve the new
+  proposal, and the stale one should be rejected in the Safe app. Nothing is
+  lost beyond the wasted approvals.
+- **A co-signer executing just before a poll can cost one wasted approval.** The
+  monitor releases a pending batch once the SSV subgraph shows those validators
+  as registered. If execution happens in the gap before indexing catches up, the
+  batch is submitted once more and approved again under a new Safe transaction
+  hash. That approval is wasted gas and the resulting transaction would revert
+  if executed; the next poll sees the registration and moves on. Nothing is lost
+  and no validator is affected.
+
 
 ## SSV Integration
 

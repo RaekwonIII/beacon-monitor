@@ -1,5 +1,5 @@
 import { readdir } from "node:fs/promises";
-import { findEnvVariable, initializeSSV } from "./utils";
+import { findEnvVariable, getViemClients, initializeSSV } from "./utils";
 
 async function loadKeystores(keystoreDir: string): Promise<string[]> {
   try {
@@ -49,7 +49,8 @@ async function generate(): Promise<void> {
   );
   const keystores = await loadKeystores(keystoreDir);
 
-  const sdk = await initializeSSV();
+  const { publicClient, walletClient } = getViemClients();
+  const sdk = await initializeSSV({ publicClient, walletClient });
 
   const { nonce } = await sdk.api.getOwnerNonce({ owner: ownerAddress });
   const { operators } = await sdk.api.getOperators({ operatorIds });

@@ -8,74 +8,36 @@ import {
 } from "./storage";
 import {
   chunk,
+  explorerTxUrl,
   findEnvVariable,
+  getViemClients,
   initializeSSV,
   resolveRegistrationBatchLimit,
+  resolveSafeAddress,
+  resolveSafeTxServiceUrl,
   waitForRegistrationsIndexed,
 } from "./utils";
+import { eoaRegistrar, safeRegistrar, type Registrar } from "./submitter";
+import { assertSafeUsable, connectSafe, type SafeTxService } from "./safe";
+import SafeApiKit from "@safe-global/api-kit";
 import { fetchValidators } from "./beacon-client";
-import { parseEther } from "viem";
+import { loadKeyshares, readKeysharesOwner } from "./keyshares";
+import { formatEther, parseEther } from "viem";
 import path from "path";
 import { fileURLToPath } from "url";
 import { KeyShareMapping, KeyShareObj } from "./types";
 
 const __filename = fileURLToPath(import.meta.url);
 export const __dirname = path.dirname(__filename);
-const EPOCH_LENGHT_MILLISECONDS = 32 * 12 * 1000;
+const EPOCH_LENGTH_MILLISECONDS = 32 * 12 * 1000;
 // The Graph's default page size, which the SDK's validator query relies on.
 const SUBGRAPH_PAGE_SIZE = 100;
 
 
 function nextEpochTime(): string {
   const now = new Date();
-  const nextEpoch = new Date(now.getTime() + EPOCH_LENGHT_MILLISECONDS);
+  const nextEpoch = new Date(now.getTime() + EPOCH_LENGTH_MILLISECONDS);
   return nextEpoch.toLocaleTimeString();
-}
-
-function normalizeKeyshare(share: any): KeyShareObj {
-  // Standard SSV keyshares file entries wrap the payload as { data, payload }.
-  const payload = share && "payload" in share ? share.payload : share;
-  if (
-    !payload ||
-    typeof payload.sharesData !== "string" ||
-    typeof payload.publicKey !== "string" ||
-    !Array.isArray(payload.operatorIds)
-  ) {
-    throw new Error("Unrecognized keyshare entry shape in keyshares file");
-  }
-  return {
-    sharesData: payload.sharesData,
-    publicKey: payload.publicKey,
-    operatorIds: payload.operatorIds,
-  };
-}
-
-async function loadKeyshares(keysharesFile: string): Promise<KeyShareObj[]> {
-  try {
-    const fileExists = await Bun.file(keysharesFile).exists();
-    if (!fileExists) {
-      throw new Error("keyshares.json file not found");
-    }
-
-    const content = await Bun.file(keysharesFile).text();
-    const data = JSON.parse(content);
-
-    // Accept both a bare array (this repo's `generate` output) and the standard
-    // SSV keyshares file object `{ version, createdAt, shares: [...] }`.
-    const shares = Array.isArray(data) ? data : data?.shares;
-    if (!Array.isArray(shares)) {
-      throw new Error(
-        "keyshares file must be an array or an object with a `shares` array",
-      );
-    }
-
-    return shares.map(normalizeKeyshare);
-  } catch (error) {
-    console.error("Failed to read keyshares.json:", error);
-    throw new Error(
-      "Failed to load keyshares. Please check keyshares.json exists and is valid.",
-    );
-  }
 }
 
 export async function main(): Promise<void> {
@@ -84,7 +46,16 @@ export async function main(): Promise<void> {
       process.env.BEACON_NODE_URL,
       "BEACON_NODE_URL",
     );
-    const sdk = await initializeSSV();
+    const { publicClient, walletClient, chain, rpcUrl } = getViemClients();
+    const safeAddress = resolveSafeAddress();
+
+    // In Safe mode the SDK is given no wallet, so it cannot sign or send an
+    // EOA transaction even if a future change reaches for a signing method.
+    const sdk = await initializeSSV({
+      publicClient,
+      walletClient: safeAddress ? undefined : walletClient,
+    });
+
     const keysharesFile = findEnvVariable(
       process.env.KEYSHARES_FILE,
       "KEYSHARES_FILE",
@@ -102,6 +73,106 @@ export async function main(): Promise<void> {
         "⚠️  REGISTRATION_DEPOSIT_ETH is unset — registering validators with a 0 ETH deposit. " +
           "Ensure the cluster is pre-funded; registering validators against an underfunded " +
           "cluster can lead to liquidation.",
+      );
+    }
+
+    let registrar: Registrar;
+    let coSignInSafeApp = false;
+    if (safeAddress) {
+      const safe = await connectSafe({
+        rpcUrl: rpcUrl ?? chain.rpcUrls.default.http[0]!,
+        signerPrivateKey: findEnvVariable(
+          process.env.PRIVATE_KEY,
+          "PRIVATE_KEY",
+        ),
+        safeAddress,
+      });
+      const readiness = await assertSafeUsable(safe, safeAddress);
+
+      // A Transaction Service exists only to gather other owners' signatures,
+      // so a Safe this signer satisfies alone never needs one. Building it
+      // unconditionally would also break mainnet, where Safe's own service
+      // refuses to construct without an API key.
+      let service: SafeTxService | undefined;
+      let txServiceUrl: string | undefined;
+      if (readiness.threshold > 1) {
+        txServiceUrl = resolveSafeTxServiceUrl(chain.id);
+        if (txServiceUrl) {
+          try {
+            service = new SafeApiKit({
+              chainId: BigInt(chain.id),
+              txServiceUrl,
+              apiKey: process.env.SAFE_API_KEY?.trim(),
+            });
+          } catch (error) {
+            // Degrade to on-chain approvals rather than refusing to start.
+            console.warn(
+              `⚠️  Cannot use the Safe Transaction Service at ${txServiceUrl}: ` +
+                `${error instanceof Error ? error.message : String(error)}`,
+            );
+            txServiceUrl = undefined;
+          }
+        }
+      }
+
+      coSignInSafeApp = Boolean(service);
+      registrar = safeRegistrar({
+        sdk,
+        safe,
+        publicClient,
+        chainId: chain.id,
+        safeAddress,
+        service,
+      });
+
+      console.log(`🔐 Safe mode: registering as ${safeAddress}`);
+      console.log(
+        `   signer ${readiness.signer} · threshold ${readiness.threshold}/` +
+          `${readiness.owners.length} · balance ${formatEther(readiness.balance)} ETH`,
+      );
+      if (readiness.threshold > 1) {
+        console.log(
+          `   Registrations need ${readiness.threshold} approvals, so each one ` +
+            `waits for co-signers before it executes.`,
+        );
+        console.log(
+          service
+            ? `   Co-signers approve in the Safe app (${txServiceUrl})`
+            : "   No Safe Transaction Service for this chain: approvals are " +
+                "recorded on-chain and will not appear in the Safe app. Set " +
+                "SAFE_TX_SERVICE_URL to enable app-based co-signing.",
+        );
+      }
+      if (depositAmount > 0n && readiness.balance < depositAmount) {
+        console.warn(
+          `⚠️  The registration deposit is paid from the Safe, which holds ` +
+            `${formatEther(readiness.balance)} ETH — less than the ` +
+            `${formatEther(depositAmount)} ETH each registration sends.`,
+        );
+      }
+    } else {
+      registrar = eoaRegistrar(sdk, walletClient.account.address);
+      console.log(`🔑 EOA mode: registering as ${registrar.ownerAddress}`);
+    }
+
+    // Keyshares are bound to an owner address; registering them from a
+    // different owner succeeds on-chain but leaves shares the operators reject.
+    const keysharesOwner = await readKeysharesOwner(keysharesFile);
+    if (
+      keysharesOwner &&
+      keysharesOwner !== registrar.ownerAddress.toLowerCase()
+    ) {
+      throw new Error(
+        `Keyshares in ${keysharesFile} are bound to owner ${keysharesOwner}, but ` +
+          `registrations are sent as ${registrar.ownerAddress}. Regenerate the ` +
+          `keyshares with OWNER_ADDRESS=${registrar.ownerAddress}.`,
+      );
+    }
+    if (!keysharesOwner) {
+      console.log(
+        "ℹ️  Keyshares file records no owner address, so the owner binding " +
+          "cannot be verified. Ensure it was generated for " +
+          `${registrar.ownerAddress}.`,
       );
     }
 
@@ -146,6 +217,11 @@ export async function main(): Promise<void> {
     const isRegistered = (pubkey: string) =>
       registeredOnSsv.has(pubkey.toLowerCase());
 
+    // Set while a Safe transaction is collecting approvals. In memory only, so
+    // restarting the monitor mid-approval abandons that Safe transaction and
+    // starts a new one; the operator can still execute the old one by hand.
+    let pendingSafeBatch: KeyShareObj[] | undefined;
+
     while (true) {
       try {
         const pendingPubkeys = filterPendingOnly(storedState);
@@ -186,16 +262,33 @@ export async function main(): Promise<void> {
           }
         }
 
+        // A co-signer can execute a pending Safe transaction elsewhere. Once any
+        // of its validators is registered, resending it would only revert, so
+        // release the batch and let this poll rebuild one from what is left.
+        if (pendingSafeBatch?.some((keyshare) => isRegistered(keyshare.publicKey))) {
+          console.log(
+            "🔓 Pending Safe batch already registered on-chain — releasing it.",
+          );
+          pendingSafeBatch = undefined;
+        }
+
         // if there's any validators that need to be registered
         if (keysharesToRegister.length > 0) {
           console.log(
             `✅ Found ${keysharesToRegister.length} activated validators to register`,
           );
 
-          // Split into transaction-sized batches. Each batch sends its own
-          // REGISTRATION_DEPOSIT_ETH, so the total deposited scales with the
+          // A Safe transaction below its threshold must be re-submitted
+          // unchanged: the batch is part of the Safe transaction hash, so
+          // folding in newly activated validators would produce a different
+          // hash and orphan the approvals already collected.
+          //
+          // Otherwise split into transaction-sized batches. Each batch sends its
+          // own REGISTRATION_DEPOSIT_ETH, so the total deposited scales with the
           // number of batches.
-          const batches = chunk(keysharesToRegister, registrationBatchLimit);
+          const batches = pendingSafeBatch
+            ? [pendingSafeBatch]
+            : chunk(keysharesToRegister, registrationBatchLimit);
           if (batches.length > 1) {
             console.log(
               `📦 Splitting into ${batches.length} transactions (max ${registrationBatchLimit} validators each)`,
@@ -208,30 +301,37 @@ export async function main(): Promise<void> {
                 `🔄 Registering ${batch.length} validators with SSV network...`,
               );
 
-              const txnReceipt = await sdk.clusters
-                .registerValidators({
-                  args: {
-                    keyshares: batch,
-                    depositAmount,
-                  },
-                })
-                .then((tx) => tx.wait());
+              const result = await registrar.register(batch, depositAmount);
 
-              // A reverted transaction still resolves the receipt, so an
-              // explicit status check is the only thing separating success
-              // from failure.
-              if (txnReceipt.status !== "success") {
-                throw new Error(
-                  `transaction reverted (tx: ${txnReceipt.transactionHash})`,
+              if (!result.executed) {
+                const { safeTxHash, approvals, threshold } = result.pending!;
+                pendingSafeBatch = batch;
+                const approvalLink = result.txHash
+                  ? explorerTxUrl(chain, result.txHash)
+                  : undefined;
+                console.log(
+                  `⏸️  Awaiting Safe co-signers: ${approvals}/${threshold} approvals.`,
                 );
+                console.log(`   Safe tx hash: ${safeTxHash}`);
+                if (approvalLink) console.log(`   our approval: ${approvalLink}`);
+                console.log(
+                  coSignInSafeApp
+                    ? "   Remaining owners can approve it in the Safe app; " +
+                        "holding the batch unchanged until it executes."
+                    : "   Remaining owners must approve this Safe tx hash " +
+                        "on-chain; holding the batch unchanged until it executes.",
+                );
+                break;
               }
 
+              pendingSafeBatch = undefined;
               for (const keyshare of batch) {
                 registeredOnSsv.add(keyshare.publicKey.toLowerCase());
               }
 
+              const link = explorerTxUrl(chain, result.txHash!);
               console.log(
-                `✅ Successfully registered validators, tx hash: ${txnReceipt.transactionHash}`,
+                `✅ Successfully registered validators, tx: ${link ?? result.txHash}`,
               );
 
               // The next batch reads the cluster snapshot from the subgraph, and
@@ -277,9 +377,9 @@ export async function main(): Promise<void> {
           process.exit(0);
         }
 
-        console.log("⏱️  Next poll in 12 minutes: ", nextEpochTime());
+        console.log("⏱️  Next poll at:", nextEpochTime());
         await new Promise((resolve) =>
-          setTimeout(resolve, EPOCH_LENGHT_MILLISECONDS),
+          setTimeout(resolve, EPOCH_LENGTH_MILLISECONDS),
         );
       } catch (error) {
         console.error(
@@ -287,7 +387,7 @@ export async function main(): Promise<void> {
         );
         console.log("⏱️  Waiting for next interval...");
         await new Promise((resolve) =>
-          setTimeout(resolve, EPOCH_LENGHT_MILLISECONDS),
+          setTimeout(resolve, EPOCH_LENGTH_MILLISECONDS),
         );
       }
     }

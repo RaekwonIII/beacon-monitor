@@ -3,7 +3,15 @@ import {
   chains,
   registerValidatorsByClusterSizeLimits,
 } from "@ssv-labs/ssv-sdk";
-import { http, createPublicClient, createWalletClient } from "viem";
+import {
+  http,
+  createPublicClient,
+  createWalletClient,
+  getAddress,
+  isAddress,
+  type PublicClient,
+  type WalletClient,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { KeyShareObj } from "./types";
 
@@ -128,6 +136,20 @@ function isSupportedChainName(name: string): name is SupportedChainName {
   return Object.hasOwn(chains, name);
 }
 
+// The SDK's Hoodi definition carries no block explorer, so fill that gap while
+// deferring to viem's own metadata wherever it exists.
+const EXPLORERS: Record<number, string> = {
+  560048: "https://hoodi.etherscan.io",
+};
+
+export function explorerTxUrl(
+  chain: { id: number; blockExplorers?: { default: { url: string } } },
+  txHash: string,
+): string | undefined {
+  const base = chain.blockExplorers?.default.url ?? EXPLORERS[chain.id];
+  return base ? `${base}/tx/${txHash}` : undefined;
+}
+
 export function resolveChain() {
   const name = findEnvVariable(process.env.CHAIN, "CHAIN").trim();
   if (!isSupportedChainName(name)) {
@@ -145,7 +167,9 @@ export function getViemClients() {
 
     // When RPC_URL is unset viem falls back to the chain's default public
     // endpoint, which is rate-limited and unsuitable for sustained polling.
-    const rpcUrl = process.env.RPC_URL?.trim();
+    // Normalised to undefined so that a blank value — the shipped
+    // .env.example default — reads as unset for `??` callers too.
+    const rpcUrl = process.env.RPC_URL?.trim() || undefined;
     const transport = rpcUrl ? http(rpcUrl) : http();
 
     const publicClient = createPublicClient({
@@ -164,17 +188,46 @@ export function getViemClients() {
 }
 
 
-export async function initializeSSV(): Promise<SSVSDK> {
+/**
+ * The Safe that owns the cluster, or undefined when registering from the EOA.
+ */
+export function resolveSafeAddress(): `0x${string}` | undefined {
+  const raw = process.env.SAFE_ADDRESS?.trim();
+  if (!raw) {
+    return undefined;
+  }
+  if (!isAddress(raw)) {
+    throw new Error(`SAFE_ADDRESS is not a valid address: ${raw}`);
+  }
+  return getAddress(raw);
+}
+
+/**
+ * Safe Transaction Service URL for this chain, or undefined when there is none.
+ *
+ * Safe's own service covers mainnet but not Hoodi, so testnet deployments point
+ * at a community-run one. With no service, co-signers can only approve
+ * on-chain, which costs gas and never appears in the Safe app.
+ */
+export function resolveSafeTxServiceUrl(chainId: number): string | undefined {
+  const configured = process.env.SAFE_TX_SERVICE_URL?.trim();
+  if (configured) {
+    return configured;
+  }
+  return chainId === 1 ? "https://api.safe.global/tx-service/eth/api" : undefined;
+}
+
+export async function initializeSSV(clients: {
+  publicClient: PublicClient;
+  walletClient?: WalletClient;
+}): Promise<SSVSDK> {
   try {
     const subgraphEndpoint = findEnvVariable(process.env.SUBGRAPH_ENDPOINT, "SUBGRAPH_ENDPOINT");
     const subgraphApiKey = findEnvVariable(process.env.SUBGRAPH_API_KEY, "SUBGRAPH_API_KEY");
 
-    const {publicClient, walletClient} = getViemClients()
-
-    // Initialize SDK with viem clients
     const sdk = new SSVSDK({
-      publicClient,
-      walletClient,
+      publicClient: clients.publicClient,
+      walletClient: clients.walletClient,
       extendedConfig: {
         subgraph: {
           apiKey: subgraphApiKey,
