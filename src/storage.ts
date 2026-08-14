@@ -1,4 +1,5 @@
-import { ValidatorResponse, StoredState, Status } from "./types";
+import type { BeaconValidatorState } from "@ssv-labs/ssv-sdk";
+import { StoredState } from "./types";
 import path from "path";
 import { fileURLToPath } from "url";
 
@@ -34,30 +35,39 @@ export async function saveValidatorStatuses(statuses: StoredState): Promise<void
   }
 }
 
+/**
+ * Fold a beacon read into the stored state.
+ *
+ * Entries are `null` for validators the beacon node does not know yet — a
+ * deposit that has not been picked up still has no beacon record. Those are
+ * left untouched rather than recorded, so they stay pending and are asked about
+ * again on the next poll.
+ */
 export function processFetchedValidators(
-  response: ValidatorResponse,
+  states: Array<BeaconValidatorState | null>,
   storedState: StoredState
 ): StoredState {
-  if (!response.data || !Array.isArray(response.data)) {
+  if (!Array.isArray(states)) {
     console.warn("⚠️  No valid validator data in response");
     return storedState;
   }
 
   const newFetchedState: StoredState = { ...storedState };
 
-  for (const item of response.data) {
-    if (!item.validator || !item.validator.pubkey) {
+  for (const state of states) {
+    if (!state?.publicKey) {
       continue;
     }
 
-    const pubkey = item.validator.pubkey;
-    const newStatus = item.status;
-    const activationEpoch = parseInt(item.validator.activation_epoch || "0");
+    // rawStatus, not status: the SDK's `status` collapses the nine beacon
+    // statuses into five stages, and registration ordering turns on
+    // `active_ongoing` specifically.
+    newFetchedState[state.publicKey] = state.rawStatus;
 
-    newFetchedState[pubkey] = newStatus;
-
-    if (newStatus === "active_ongoing") {
-      console.log(`✅ Activated: pubkey: ${pubkey}, activation_epoch: ${activationEpoch}`);
+    if (state.rawStatus === "active_ongoing") {
+      console.log(
+        `✅ Activated: pubkey: ${state.publicKey}, activation_epoch: ${state.activationEpoch ?? 0}`,
+      );
     }
   }
 

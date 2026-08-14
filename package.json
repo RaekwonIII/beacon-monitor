@@ -33,7 +33,11 @@
     "@safe-global/api-kit": "^5",
     "@safe-global/protocol-kit": "^8",
     "@safe-global/types-kit": "^4",
-    "@ssv-labs/ssv-sdk": "^1.0.2",
-    "viem": "^2.45.1"
+    "@ssv-labs/ssv-sdk": "^1.1.0",
+    "viem": "^2.55.11"
+  },
+  "// overrides": "The SDK depends on viem directly rather than as a peer, so a second copy gets nested. viem's Chain and Client types are nominal enough that two copies do not interoperate, and this project hands its own publicClient and chain to the SSVSDK constructor. Pinning one version keeps that call type-checkable.",
+  "overrides": {
+    "viem": "2.55.11"
   }
 }

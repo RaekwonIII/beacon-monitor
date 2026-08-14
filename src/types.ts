@@ -1,33 +1,13 @@
-export type Status =
-  | "pending_initialized"
-  | "pending_queued"
-  | "active_ongoing"
-  | "active_exiting"
-  | "active_slashed"
-  | "exited_unslashed"
-  | "exited_slashed"
-  | "withdrawal_possible"
-  | "withdrawal_done";
+import type { RawBeaconValidatorStatus } from "@ssv-labs/ssv-sdk";
 
-
-export interface ValidatorResponse {
-  execution_optimistic: boolean;
-  data: Array<{
-    index: string;
-    balance: string;
-    status: Status;
-    validator: {
-      pubkey: string;
-      activation_eligibility_epoch: string;
-      activation_epoch: string;
-      exit_epoch: string;
-      withdrawable_epoch: string;
-      withdrawal_credentials: string;
-      slashed: string;
-      effective_balance: string;
-    };
-  }>;
-}
+/**
+ * The beacon chain's own validator status strings.
+ *
+ * Aliased to the SDK's type rather than restated, so the two cannot drift: the
+ * stored state is compared against these values (`active_ongoing` in
+ * particular) to decide what is safe to register.
+ */
+export type Status = RawBeaconValidatorStatus;
 
 export interface StoredState {
   [pubkey: string]: Status;

@@ -21,7 +21,7 @@ import {
 import { eoaRegistrar, safeRegistrar, type Registrar } from "./submitter";
 import { assertSafeUsable, connectSafe, type SafeTxService } from "./safe";
 import SafeApiKit from "@safe-global/api-kit";
-import { fetchValidators } from "./beacon-client";
+import { getBeaconValidatorStates } from "@ssv-labs/ssv-sdk";
 import {
   loadKeyshares,
   readKeysharesOwner,
@@ -237,8 +237,13 @@ export async function main(): Promise<void> {
 
         if (pendingPubkeys.length > 0) {
           console.log("⏱️  Polling for new validator activations...");
-          const response = await fetchValidators(beaconUrl, pendingPubkeys);
-          storedState = processFetchedValidators(response, storedState);
+          // The SDK batches this for us: above 64 ids (the beacon spec's cap on
+          // the GET id query) or a long URL it switches to the POST form, so a
+          // large pending set no longer risks a 414.
+          const states = await getBeaconValidatorStates(beaconUrl, {
+            validatorIds: pendingPubkeys,
+          });
+          storedState = processFetchedValidators(states, storedState);
           await saveValidatorStatuses(storedState);
         }
 
